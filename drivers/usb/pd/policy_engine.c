@@ -900,6 +900,91 @@ static int pd_eval_src_caps(struct usbpd *pd)
 	return 0;
 }
 
+/*
+ * Polaris PPS auto PDO selection (experimental kernel variant).
+ *
+ * Called after pd_eval_src_caps() has parsed the source capabilities and
+ * defaulted the RDO to PDO1 (5V). Prefer the highest fixed PDO between 5V
+ * and 9V; if none exists, request 9V/2A from the first suitable PPS APDO.
+ * If neither is available, leave the 5V default in place.
+ *
+ * The DTS mi,pd_vbus_max_limit (9V on polaris) and MAX_ALLOWED_APDO_UV are
+ * both respected. This runs in the initial request path, so no userspace
+ * select_pdo helper is required.
+ */
+static void pd_polaris_auto_select_pdo(struct usbpd *pd)
+{
+	int i;
+	int best = 0;
+	int best_uv = 0;
+	int best_ua = 0;
+	int max_uv = MAX_ALLOWED_APDO_UV;
+	u32 pdo;
+
+	if (pd->limit_pd_vbus && pd->pd_vbus_max_limit > 0 &&
+	    pd->pd_vbus_max_limit < max_uv)
+		max_uv = pd->pd_vbus_max_limit;
+
+	for (i = 0; i < PD_MAX_DATA_OBJ; i++) {
+		int uv, ua;
+
+		pdo = pd->received_pdos[i];
+		if (!pdo)
+			break;
+		if (PD_SRC_PDO_TYPE(pdo) != PD_SRC_PDO_TYPE_FIXED)
+			continue;
+		uv = PD_SRC_PDO_FIXED_VOLTAGE(pdo) * 50 * 1000;
+		ua = PD_SRC_PDO_FIXED_MAX_CURR(pdo) * 10;
+		if (uv <= 5000000 || uv > max_uv)
+			continue;
+		if (!best || uv > best_uv || (uv == best_uv && ua > best_ua)) {
+			best = i + 1;
+			best_uv = uv;
+			best_ua = ua;
+		}
+	}
+
+	if (best && pd_select_pdo(pd, best, 0, 0) == 0) {
+		usbpd_info(&pd->dev,
+			"Polaris auto PDO: fixed PDO%d %d mV/%d mA\n",
+			best, best_uv / 1000, best_ua / 1000);
+		return;
+	}
+
+	for (i = 0; i < PD_MAX_DATA_OBJ; i++) {
+		int min_uv, apdo_max_uv, max_ua, req_uv, req_ua;
+
+		pdo = pd->received_pdos[i];
+		if (!pdo)
+			break;
+		if (PD_SRC_PDO_TYPE(pdo) != PD_SRC_PDO_TYPE_AUGMENTED)
+			continue;
+		/* APDO type bits 0 = SPR PPS (same test as pd_eval_src_caps) */
+		if (PD_APDO_PPS(pdo))
+			continue;
+		min_uv = PD_APDO_MIN_VOLT(pdo) * 100 * 1000;
+		apdo_max_uv = PD_APDO_MAX_VOLT(pdo) * 100 * 1000;
+		max_ua = PD_APDO_MAX_CURR(pdo) * 50 * 1000;
+		req_uv = 9000000;
+		req_ua = 2000000;
+		if (apdo_max_uv < req_uv || min_uv > req_uv || max_ua < req_ua)
+			continue;
+		if (req_uv > max_uv)
+			req_uv = max_uv;
+		if (req_uv < min_uv)
+			continue;
+		if (pd_select_pdo(pd, i + 1, req_uv, req_ua) == 0) {
+			usbpd_info(&pd->dev,
+				"Polaris auto PDO: PPS PDO%d %d mV/%d mA\n",
+				i + 1, req_uv / 1000, req_ua / 1000);
+			return;
+		}
+	}
+
+	usbpd_info(&pd->dev,
+		"Polaris auto PDO: no fixed/PPS 9V option, keeping 5V default\n");
+}
+
 static void pd_send_hard_reset(struct usbpd *pd)
 {
 	union power_supply_propval val = {0};
@@ -1522,6 +1607,8 @@ static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 			usbpd_err(&pd->dev, "Invalid src_caps received. Skipping request\n");
 			break;
 		}
+		/* Polaris PPS: auto-select 9V fixed/PPS instead of staying at 5V. */
+		pd_polaris_auto_select_pdo(pd);
 		pd->current_state = PE_SNK_SELECT_CAPABILITY;
 		/* fall-through */
 
