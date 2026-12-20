@@ -790,6 +790,14 @@ static int pd_select_pdo(struct usbpd *pd, int pdo_pos, int uv, int ua)
 		curr = max_current = PD_SRC_PDO_FIXED_MAX_CURR(pdo) * 10;
 
 		/*
+		 * Polaris: the auto selector may request a lower operating
+		 * current (ua > 0) than the PDO maximum, e.g. 2A on a 9V/3A
+		 * PDO, to avoid tripping charger/cable protection.
+		 */
+		if (ua > 0 && ua < curr * 1000)
+			curr = ua / 1000;
+
+		/*
 		 * Check if the PDO has enough current, otherwise set the
 		 * Capability Mismatch flag
 		 */
@@ -944,10 +952,10 @@ static void pd_polaris_auto_select_pdo(struct usbpd *pd)
 		}
 	}
 
-	if (best && pd_select_pdo(pd, best, 0, 0) == 0) {
+	if (best && pd_select_pdo(pd, best, 0, 2000000) == 0) {
 		usbpd_info(&pd->dev,
-			"Polaris auto PDO: fixed PDO%d %d mV/%d mA\n",
-			best, best_uv / 1000, best_ua / 1000);
+			"Polaris auto PDO: fixed PDO%d %d mV/%d mA (operating %d mA)\n",
+			best, best_uv / 1000, best_ua, 2000);
 		return;
 	}
 
